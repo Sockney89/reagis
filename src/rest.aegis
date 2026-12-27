@@ -1,0 +1,45 @@
+// REST serving mode over the Aegis HTTP/1.1 stdlib.
+
+struct RestServer {}
+
+impl RestServer {
+    fn serve(self, port: Int) -> Int {
+        let http = Http {}
+        let mut store: Map[Str, RValue] = {}
+        let engine = ReagisEngine {}
+        let codec = JsonCodec {}
+
+        let handler = |req: Request| -> Response {
+            let h = Http {}
+            let path = h.strip_query(req.path)
+
+            if path == "/health" {
+                return h.respond_json(`{"status":"ok"}`)
+            }
+            if path == "/" {
+                return h.respond_json(`{"name":"reagis","aegis":"0.9.0","modes":["tcp","rest"]}`)
+            }
+            if req.method == "POST" && path == "/command" {
+                match engine.parse_rest_command(req.body) {
+                    ok(tokens) => {
+                        return h.respond_json(codec.encode(engine.exec(store, tokens)))
+                    }
+                    err(e) => {
+                        return h.respond_status(400, codec.error(e))
+                    }
+                }
+            }
+            if req.method == "GET" && path == "/get" {
+                let key = req.query.get_or("key", "")
+                let tokens: List[Str] = ["GET", key]
+                return h.respond_json(codec.encode(engine.exec(store, tokens)))
+            }
+            return h.respond_404()
+        }
+
+        println("READY rest " + str(port))
+        // serve_inline keeps the in-memory store in one process; supervised
+        // `serve` runs isolated workers with separate stores.
+        return http.serve_inline(port, handler)
+    }
+}

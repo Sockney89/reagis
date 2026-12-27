@@ -1,0 +1,136 @@
+// Native engine tests: drive ReagisEngine directly, no sockets.
+
+struct Tests {
+    mut passed: Int,
+    mut failed: Int
+}
+
+impl Tests {
+    fn check(mut self, name: Str, got: Str, want: Str) -> Empty {
+        if got == want {
+            self.passed = self.passed + 1
+        } else {
+            self.failed = self.failed + 1
+            println("FAIL " + name + ": got '" + got + "' want '" + want + "'")
+        }
+    }
+
+    fn count(self, s: Str) -> Int {
+        if s == "" {
+            return 0
+        }
+        let parts = s.split(",")
+        return parts.length()
+    }
+
+    fn render(self, rep: Reply) -> Str {
+        match rep {
+            Reply::Simple(s) => { return s }
+            Reply::Int(n) => { return str(n) }
+            Reply::Bulk(s) => { return s }
+            Reply::Nil => { return "(nil)" }
+            Reply::Arr(xs) => { return xs.join(",") }
+            Reply::Hash(m) => { return "hash(" + str(m.length()) + ")" }
+        }
+    }
+
+    fn run(self, mut store: Map[Str, RValue], line: Str) -> Str {
+        let engine = ReagisEngine {}
+        let tokens = engine.tokenize(line)
+        match engine.exec(store, tokens) {
+            ok(rep) => { return self.render(rep) }
+            err(e) => {
+                let errors = Errors {}
+                return "ERR " + errors.message(e)
+            }
+        }
+    }
+
+    fn run_json(self, mut store: Map[Str, RValue], body: Str) -> Str {
+        let engine = ReagisEngine {}
+        match engine.parse_rest_command(body) {
+            ok(tokens) => {
+                match engine.exec(store, tokens) {
+                    ok(rep) => { return self.render(rep) }
+                    err(e) => {
+                        let errors = Errors {}
+                        return "ERR " + errors.message(e)
+                    }
+                }
+            }
+            err(e) => {
+                let errors = Errors {}
+                return "ERR " + errors.message(e)
+            }
+        }
+    }
+
+    fn main(self) -> Int {
+        let mut t = Tests { passed: 0, failed: 0 }
+        let mut store: Map[Str, RValue] = {}
+
+        t.check("ping", t.run(store, "PING"), "PONG")
+        t.check("set", t.run(store, "SET foo bar"), "OK")
+        t.check("get", t.run(store, "GET foo"), "bar")
+        t.check("get-missing", t.run(store, "GET nope"), "(nil)")
+        t.check("wrongtype", t.run(store, "LPUSH foo x"), "ERR WRONGTYPE")
+        t.check("arity", t.run(store, "GET"), "ERR wrong number of args")
+        t.check("badkey", t.run(store, "SET bad! v"), "ERR invalid key")
+        t.check("unknown", t.run(store, "NOPE"), "ERR unknown command")
+
+        t.check("incr", t.run(store, "INCR c"), "1")
+        t.check("incr2", t.run(store, "INCR c"), "2")
+        t.check("incrby", t.run(store, "INCRBY c 3"), "5")
+        t.check("decrby", t.run(store, "DECRBY c 2"), "3")
+        t.check("mset", t.run(store, "MSET a 1 b 2"), "OK")
+        t.check("mget", t.run(store, "MGET a b z"), "1,2,")
+        t.check("del", t.run(store, "DEL a b"), "2")
+        t.check("exists", t.run(store, "EXISTS a"), "0")
+
+        t.check("rpush", t.run(store, "RPUSH l a b c d"), "4")
+        t.check("lrange", t.run(store, "LRANGE l 1 2"), "b,c")
+        t.check("ltrim", t.run(store, "LTRIM l 0 1"), "OK")
+        t.check("lrange2", t.run(store, "LRANGE l 0 -1"), "a,b")
+        t.check("lpop", t.run(store, "LPOP l"), "a")
+        t.check("llen", t.run(store, "LLEN l"), "1")
+
+        t.check("sadd", t.run(store, "SADD s x y z"), "3")
+        t.check("scard", t.run(store, "SCARD s"), "3")
+        t.check("sismember", t.run(store, "SISMEMBER s y"), "1")
+        t.check("srem", t.run(store, "SREM s y"), "1")
+        t.check("sunion-card", str(t.count(t.run(store, "SUNION s s"))), "2")
+
+        t.check("hset", t.run(store, "HSET h f1 v1 f2 v2"), "2")
+        t.check("hget", t.run(store, "HGET h f1"), "v1")
+        t.check("hlen", t.run(store, "HLEN h"), "2")
+        t.check("hexists", t.run(store, "HEXISTS h f2"), "1")
+        t.check("hincrby", t.run(store, "HINCRBY h n 4"), "4")
+        t.check("hincrby2", t.run(store, "HINCRBY h n 1"), "5")
+        t.check("hmget", t.run(store, "HMGET h f1 z"), "v1,")
+        t.check("hdel", t.run(store, "HDEL h f1 f2"), "2")
+
+        t.check("zadd", t.run(store, "ZADD z 5 e 1 a 3 c"), "3")
+        t.check("zrange", t.run(store, "ZRANGE z 0 -1"), "a,c,e")
+        t.check("zrange-scores", t.run(store, "ZRANGE z 0 -1 WITHSCORES"), "a,1,c,3,e,5")
+        t.check("zrevrange", t.run(store, "ZREVRANGE z 0 1"), "e,c")
+        t.check("zrank", t.run(store, "ZRANK z c"), "1")
+        t.check("zscore", t.run(store, "ZSCORE z a"), "1")
+        t.check("zcount", t.run(store, "ZCOUNT z 2 4"), "1")
+        t.check("zincrby", t.run(store, "ZINCRBY z 2 a"), "3")
+        t.check("zrem", t.run(store, "ZREM z e"), "1")
+        t.check("zcard", t.run(store, "ZCARD z"), "2")
+
+        t.check("json-set", t.run_json(store, `{"cmd":"JSON.SET","args":["j","{\"a\":1}"]}`), "OK")
+        t.check("json-get", t.run_json(store, `{"cmd":"JSON.GET","args":["j"]}`), `{"a":1}`)
+        t.check("json-type", t.run_json(store, `{"cmd":"JSON.TYPE","args":["j"]}`), "obj")
+
+        t.check("rename", t.run(store, "RENAME foo foo2"), "OK")
+        t.check("rename-get", t.run(store, "GET foo2"), "bar")
+        t.check("rename-old", t.run(store, "EXISTS foo"), "0")
+        t.check("type-list", t.run(store, "TYPE l"), "list")
+        t.check("dbsize", t.run(store, "DBSIZE"), "7")
+
+        println("native tests: passed=" + str(t.passed) + " failed=" + str(t.failed))
+        return t.failed
+    }
+}

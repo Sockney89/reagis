@@ -1,0 +1,121 @@
+// TCP serving mode, driven by the Aegis I/O reactor.
+
+// Line framing over one connection. The buffer lives in a captured Map so it
+// survives between reactor callbacks.
+struct LineReader {}
+
+impl LineReader {
+    fn feed(self, net: Net, c: Handle[TcpConn], mut cell: Map[Str, Str], mut store: Map[Str, RValue], chunk: Str) -> Empty {
+        let mut buf = cell.get_or("buf", "")
+        buf = buf + chunk
+        let mut idx = buf.index_of("\n")
+        while idx >= 0 {
+            let mut line = buf.substring(0, idx)
+            buf = buf.substring(idx + 1, buf.length())
+            if line.length() > 0 && line[line.length() - 1] == "\r" {
+                line = line.substring(0, line.length() - 1)
+            }
+            if line.length() > 0 {
+                let engine = ReagisEngine {}
+                let codec = RespCodec {}
+                let tokens = engine.tokenize(line)
+                let resp = codec.encode(engine.exec(store, tokens))
+                net.send(c, resp)
+            }
+            idx = buf.index_of("\n")
+        }
+        cell.insert("buf", buf)
+    }
+
+    fn drain(self, net: Net, c: Handle[TcpConn], mut cell: Map[Str, Str], mut store: Map[Str, RValue]) -> Empty {
+        let mut chunk = net.recv(c, 4096)
+        while chunk != "" {
+            self.feed(net, c, cell, store, chunk)
+            chunk = net.recv(c, 4096)
+        }
+    }
+}
+
+struct TcpServer {}
+
+impl TcpServer {
+    // Blocking accept loop: one connection at a time, lowest latency.
+    fn serve(self, port: Int) -> Int {
+        let net = Net {}
+        if net.init() != 0 {
+            println("net init failed")
+            return 1
+        }
+        let l = net.listen("127.0.0.1", port)
+        if l == null {
+            println("listen failed")
+            return 1
+        }
+        println("READY tcp " + str(net.port(l)))
+        let mut store: Map[Str, RValue] = {}
+        loop {
+            let conn = net.accept(l)
+            if conn == null {
+                break
+            }
+            let mut cell: Map[Str, Str] = {"buf": ""}
+            let reader = LineReader {}
+            let mut running = true
+            while running {
+                let chunk = net.recv(conn, 4096)
+                if chunk == "" {
+                    running = false
+                } else {
+                    reader.feed(net, conn, cell, store, chunk)
+                }
+            }
+            net.close_conn(conn)
+        }
+        net.close_listener(l)
+        return 0
+    }
+
+    // Event-driven variant over the Aegis I/O reactor. Correct and concurrent,
+    // but on Windows the runtime event loop adds ~15 ms per wake, so it is
+    // opt-in rather than the default.
+    fn serve_reactor(self, port: Int) -> Int {
+        let net = Net {}
+        if net.init() != 0 {
+            println("net init failed")
+            return 1
+        }
+        let l = net.listen("127.0.0.1", port)
+        if l == null {
+            println("listen failed")
+            return 1
+        }
+        net.listener_set_nonblocking(l, true)
+        println("READY tcp-async " + str(net.port(l)))
+        let mut store: Map[Str, RValue] = {}
+
+        net.watch_listener(l, 1, | | {
+            let c = net.accept(l)
+            if c == null {
+                return
+            }
+            net.set_nonblocking(c, true)
+            let mut cell: Map[Str, Str] = {"buf": ""}
+            net.watch_conn(c, 1 | 4, | | {
+                let reader = LineReader {}
+                reader.drain(net, c, cell, store)
+                let ev = net.poll(c, 1 | 4, 0)
+                if ev != 0 {
+                    // Readable after a full drain means EOF; hup/error also lands here.
+                    let retry = net.recv(c, 4096)
+                    if retry == "" {
+                        net.unwatch_conn(c)
+                        net.close_conn(c)
+                    } else {
+                        reader.feed(net, c, cell, store, retry)
+                    }
+                }
+            })
+        })
+        return 0
+    }
+}

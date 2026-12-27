@@ -1,0 +1,48 @@
+// Reagis entry point: pick a serving mode and port from the CLI.
+
+struct App {}
+
+impl App {
+    fn main(self) -> Int {
+        let cli = Cli {}
+        let pos = cli.positionals()
+        let mut mode = "tcp"
+        if pos.length() >= 1 {
+            mode = pos[0]
+        }
+        let mut port_arg = 0
+        if pos.length() >= 2 {
+            match pos[1].to_int() {
+                ok(n) => { port_arg = n }
+                err(_) => { port_arg = 0 }
+            }
+        }
+        match mode {
+            "tcp" => {
+                let mut p = 6380
+                if port_arg > 0 {
+                    p = port_arg
+                }
+                return TcpServer {}.serve(p)
+            }
+            "tcp-async" => {
+                let mut p = 6380
+                if port_arg > 0 {
+                    p = port_arg
+                }
+                return TcpServer {}.serve_reactor(p)
+            }
+            "rest" => {
+                let mut p = 8080
+                if port_arg > 0 {
+                    p = port_arg
+                }
+                return RestServer {}.serve(p)
+            }
+            _ => {
+                println("usage: reagis [tcp|tcp-async|rest] [port]")
+                return 1
+            }
+        }
+    }
+}

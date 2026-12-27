@@ -1,0 +1,1499 @@
+// The Reagis command engine: tokenizing, argument validation and dispatch.
+
+// Process-wide command counters for INFO, using the Metrics seed module.
+let mut command_counts: Map[Str, Int] = {}
+let started_ms: Int = now_ms()
+
+// Typed access to a token list. Arity is checked once, then `at` is safe by
+// contract: a violated contract is an internal bug, not user input.
+struct Args {
+    tokens: List[Str]
+}
+
+impl Args {
+    fn len(self) -> Int {
+        return self.tokens.length()
+    }
+
+    requires i >= 0 && i < self.tokens.length()
+    fn at(self, i: Int) -> Str {
+        return self.tokens[i]
+    }
+
+    fn exact(self, n: Int) -> Result[Empty, CommandError] {
+        if self.tokens.length() == n {
+            return ok
+        }
+        return err(CommandError::Arity)
+    }
+
+    fn between(self, lo: Int, hi: Int) -> Result[Empty, CommandError] {
+        let n = self.tokens.length()
+        if n >= lo && n <= hi {
+            return ok
+        }
+        return err(CommandError::Arity)
+    }
+
+    fn at_least(self, n: Int) -> Result[Empty, CommandError] {
+        if self.tokens.length() >= n {
+            return ok
+        }
+        return err(CommandError::Arity)
+    }
+
+    fn valid_key(self, k: Str) -> Bool {
+        if k == "" {
+            return false
+        }
+        if k.length() > 256 {
+            return false
+        }
+        let mut i = 0
+        while i < k.length() {
+            let c = k[i]
+            let good = (c >= "a" && c <= "z") || (c >= "A" && c <= "Z") || (c >= "0" && c <= "9") || c == "_" || c == ":" || c == "-" || c == "."
+            if !good {
+                return false
+            }
+            i = i + 1
+        }
+        return true
+    }
+
+    fn key(self, i: Int) -> Result[Str, CommandError] {
+        let k = self.at(i)
+        if !self.valid_key(k) {
+            return err(CommandError::InvalidKey)
+        }
+        return ok(k)
+    }
+
+    fn int(self, i: Int) -> Result[Int, CommandError] {
+        match self.at(i).to_int() {
+            ok(n) => { return ok(n) }
+            err(_) => { return err(CommandError::InvalidNumber) }
+        }
+    }
+
+    fn float(self, i: Int) -> Result[Float, CommandError] {
+        match self.at(i).to_float() {
+            ok(f) => { return ok(f) }
+            err(_) => { return err(CommandError::InvalidNumber) }
+        }
+    }
+}
+
+struct ReagisEngine {}
+
+impl ReagisEngine {
+    fn record(self, cmd: Str) -> Empty {
+        let metrics = Metrics {}
+        command_counts = metrics.inc(command_counts, "total", 1)
+        command_counts = metrics.inc(command_counts, cmd, 1)
+    }
+
+    // Quote-aware splitter: spaces separate tokens, double quotes group them,
+    // and backslash escapes the next character inside quotes.
+    fn tokenize(self, line: Str) -> List[Str] {
+        let mut tokens: List[Str] = []
+        let mut i = 0
+        let n = line.length()
+        let mut cur: List[Str] = []
+        let mut in_quote = false
+        while i < n {
+            let c = line[i]
+            if in_quote {
+                if c == "\\" {
+                    i = i + 1
+                    if i < n {
+                        cur.append(line[i])
+                    }
+                } else if c == "\"" {
+                    tokens.append(cur.join(""))
+                    cur = []
+                    in_quote = false
+                } else {
+                    cur.append(c)
+                }
+            } else {
+                if c == " " || c == "\t" || c == "\r" || c == "\n" {
+                    if cur.length() > 0 {
+                        tokens.append(cur.join(""))
+                        cur = []
+                    }
+                } else if c == "\"" {
+                    if cur.length() > 0 {
+                        tokens.append(cur.join(""))
+                        cur = []
+                    }
+                    in_quote = true
+                } else {
+                    cur.append(c)
+                }
+            }
+            i = i + 1
+        }
+        if cur.length() > 0 {
+            tokens.append(cur.join(""))
+        }
+        return tokens
+    }
+
+    fn json_arg(self, j: Json) -> Str {
+        match j {
+            Json::Str(s) => { return s }
+            Json::Int(n) => { return str(n) }
+            Json::Num(f) => { return str(f) }
+            Json::Bool(b) => {
+                if b {
+                    return "true"
+                }
+                return "false"
+            }
+            _ => { return "" }
+        }
+    }
+
+    // REST accepts {"cmd": "...", "args": [...]} or ["CMD", "arg", ...].
+    fn parse_rest_command(self, body: Str) -> Result[List[Str], CommandError] {
+        let jp = JsonParser {}
+        let mut parsed = Json::Null
+        match jp.parse(body) {
+            ok(j) => { parsed = j }
+            err(_) => { return err(CommandError::InvalidJson) }
+        }
+        let mut tokens: List[Str] = []
+        match jp.as_obj(parsed) {
+            some(obj) => {
+                match jp.get(parsed, "cmd") {
+                    some(v) => {
+                        match v {
+                            Json::Str(s) => { tokens.append(s) }
+                            _ => {}
+                        }
+                    }
+                    none => {}
+                }
+                match jp.get(parsed, "args") {
+                    some(v) => {
+                        match jp.as_arr(v) {
+                            some(arr) => {
+                                let mut i = 0
+                                while i < arr.length() {
+                                    tokens.append(self.json_arg(arr[i]))
+                                    i = i + 1
+                                }
+                            }
+                            none => {}
+                        }
+                    }
+                    none => {}
+                }
+            }
+            none => {
+                match jp.as_arr(parsed) {
+                    some(arr) => {
+                        if arr.length() > 0 {
+                            match arr[0] {
+                                Json::Str(s) => { tokens.append(s) }
+                                _ => {}
+                            }
+                            let mut i = 1
+                            while i < arr.length() {
+                                tokens.append(self.json_arg(arr[i]))
+                                i = i + 1
+                            }
+                        }
+                    }
+                    none => {}
+                }
+            }
+        }
+        if tokens.length() == 0 {
+            return err(CommandError::InvalidJson)
+        }
+        return ok(tokens)
+    }
+
+    // --- shared helpers ---
+
+    fn norm_index(self, idx: Int, n: Int) -> Int {
+        let mut i = idx
+        if i < 0 {
+            i = n + i
+        }
+        if i < 0 {
+            i = 0
+        }
+        return i
+    }
+
+    fn range_of(self, xs: List[Str], start: Int, stop: Int) -> List[Str] {
+        let n = xs.length()
+        if n == 0 {
+            return []
+        }
+        let s = self.norm_index(start, n)
+        let mut e = stop
+        if e < 0 {
+            e = n + e
+        }
+        if e >= n {
+            e = n - 1
+        }
+        if s > e {
+            return []
+        }
+        return xs.slice(s, e + 1)
+    }
+
+    fn push_list(self, mut store: Map[Str, RValue], key: Str, tokens: List[Str], from: Int, left: Bool) -> Result[Int, CommandError] {
+        let mut lst: List[Str] = []
+        if store.contains(key) {
+            match store[key] {
+                RValue::ListV(v) => { lst = v }
+                _ => { return err(CommandError::WrongType) }
+            }
+        }
+        let mut vals: List[Str] = []
+        let mut i = from
+        while i < tokens.length() {
+            vals.append(tokens[i])
+            i = i + 1
+        }
+        if left {
+            let rev = vals.reverse()
+            let mut nl: List[Str] = []
+            loop v in rev {
+                nl.append(v)
+            }
+            loop v in lst {
+                nl.append(v)
+            }
+            lst = nl
+        } else {
+            loop v in vals {
+                lst.append(v)
+            }
+        }
+        store.insert(key, RValue::ListV(lst))
+        return ok(lst.length())
+    }
+
+    fn incr_by(self, mut store: Map[Str, RValue], key: Str, delta: Int) -> Result[Int, CommandError] {
+        if !store.contains(key) {
+            store.insert(key, RValue::StrV(str(delta)))
+            return ok(delta)
+        }
+        match store[key] {
+            RValue::StrV(v) => {
+                match v.to_int() {
+                    ok(n) => {
+                        let nv = n + delta
+                        store.insert(key, RValue::StrV(str(nv)))
+                        return ok(nv)
+                    }
+                    err(_) => { return err(CommandError::InvalidNumber) }
+                }
+            }
+            _ => { return err(CommandError::WrongType) }
+        }
+    }
+
+    // Sort a sorted-set map by score ascending, breaking ties by member.
+    fn zsorted(self, m: Map[Str, Float]) -> List[Str] {
+        let members = m.keys()
+        return members.sort(|a: Str, b: Str| {
+            let sa = m.get_or(a, 0.0)
+            let sb = m.get_or(b, 0.0)
+            if sa < sb {
+                return -1
+            }
+            if sa > sb {
+                return 1
+            }
+            if a < b {
+                return -1
+            }
+            if a > b {
+                return 1
+            }
+            return 0
+        })
+    }
+
+    fn remove_at(self, xs: List[Str], idx: Int) -> List[Str] {
+        let mut out: List[Str] = []
+        let mut i = 0
+        loop x in xs {
+            if i != idx {
+                out.append(x)
+            }
+            i = i + 1
+        }
+        return out
+    }
+
+    // Glob matcher for KEYS: '*' and '?' with backtracking.
+    fn glob(self, pat: Str, s: Str) -> Bool {
+        if pat.length() == 0 {
+            return s.length() == 0
+        }
+        let pc = pat[0]
+        if pc == "*" {
+            if self.glob(pat.substring(1, pat.length()), s) {
+                return true
+            }
+            if s.length() == 0 {
+                return false
+            }
+            return self.glob(pat, s.substring(1, s.length()))
+        }
+        if s.length() == 0 {
+            return false
+        }
+        if pc == "?" || pc == s[0] {
+            return self.glob(pat.substring(1, pat.length()), s.substring(1, s.length()))
+        }
+        return false
+    }
+
+    fn score_bound(self, s: Str) -> Result[Float, CommandError] {
+        if s == "-inf" {
+            return ok(-9223372036854775807.0)
+        }
+        if s == "+inf" || s == "inf" {
+            return ok(9223372036854775807.0)
+        }
+        match s.to_float() {
+            ok(f) => { return ok(f) }
+            err(_) => { return err(CommandError::InvalidNumber) }
+        }
+    }
+
+    // --- dispatch ---
+
+    fn exec(self, mut store: Map[Str, RValue], tokens: List[Str]) -> Result[Reply, CommandError] {
+        if tokens.length() == 0 {
+            return err(CommandError::EmptyCommand)
+        }
+        let cmd = tokens[0].to_upper()
+        self.record(cmd)
+        match cmd {
+            "PING" => {
+                let a = Args { tokens: tokens }
+                a.between(1, 2)?
+                if a.len() == 2 {
+                    return ok(Reply::Bulk(a.at(1)))
+                }
+                return ok(Reply::Simple("PONG"))
+            }
+            "ECHO" => {
+                let a = Args { tokens: tokens }
+                a.exact(2)?
+                return ok(Reply::Bulk(a.at(1)))
+            }
+            "SET" => {
+                let a = Args { tokens: tokens }
+                a.exact(3)?
+                let key = a.key(1)?
+                store.insert(key, RValue::StrV(a.at(2)))
+                return ok(Reply::Simple("OK"))
+            }
+            "SETNX" => {
+                let a = Args { tokens: tokens }
+                a.exact(3)?
+                let key = a.key(1)?
+                if store.contains(key) {
+                    return ok(Reply::Int(0))
+                }
+                store.insert(key, RValue::StrV(a.at(2)))
+                return ok(Reply::Int(1))
+            }
+            "GET" => {
+                let a = Args { tokens: tokens }
+                a.exact(2)?
+                let key = a.key(1)?
+                match store.get(key) {
+                    some(v) => {
+                        match v {
+                            RValue::StrV(s) => { return ok(Reply::Bulk(s)) }
+                            _ => { return err(CommandError::WrongType) }
+                        }
+                    }
+                    none => { return ok(Reply::Nil) }
+                }
+            }
+            "GETSET" => {
+                let a = Args { tokens: tokens }
+                a.exact(3)?
+                let key = a.key(1)?
+                let mut old = Reply::Nil
+                if store.contains(key) {
+                    match store[key] {
+                        RValue::StrV(s) => { old = Reply::Bulk(s) }
+                        _ => { return err(CommandError::WrongType) }
+                    }
+                }
+                store.insert(key, RValue::StrV(a.at(2)))
+                return ok(old)
+            }
+            "GETDEL" => {
+                let a = Args { tokens: tokens }
+                a.exact(2)?
+                let key = a.key(1)?
+                if !store.contains(key) {
+                    return ok(Reply::Nil)
+                }
+                match store[key] {
+                    RValue::StrV(s) => {
+                        store.remove(key)
+                        return ok(Reply::Bulk(s))
+                    }
+                    _ => { return err(CommandError::WrongType) }
+                }
+            }
+            "MSET" => {
+                let a = Args { tokens: tokens }
+                a.at_least(3)?
+                if (a.len() - 1) % 2 != 0 {
+                    return err(CommandError::Arity)
+                }
+                let mut i = 1
+                while i < a.len() {
+                    if !a.valid_key(a.at(i)) {
+                        return err(CommandError::InvalidKey)
+                    }
+                    i = i + 2
+                }
+                i = 1
+                while i < a.len() {
+                    store.insert(a.at(i), RValue::StrV(a.at(i + 1)))
+                    i = i + 2
+                }
+                return ok(Reply::Simple("OK"))
+            }
+            "MGET" => {
+                let a = Args { tokens: tokens }
+                a.at_least(2)?
+                let mut out: List[Str] = []
+                let mut i = 1
+                while i < a.len() {
+                    let key = a.key(i)?
+                    if store.contains(key) {
+                        match store[key] {
+                            RValue::StrV(s) => { out.append(s) }
+                            _ => { out.append("") }
+                        }
+                    } else {
+                        out.append("")
+                    }
+                    i = i + 1
+                }
+                return ok(Reply::Arr(out))
+            }
+            "DEL" => {
+                let a = Args { tokens: tokens }
+                a.at_least(2)?
+                let mut count = 0
+                let mut i = 1
+                while i < a.len() {
+                    let key = a.key(i)?
+                    if store.remove(key) {
+                        count = count + 1
+                    }
+                    i = i + 1
+                }
+                return ok(Reply::Int(count))
+            }
+            "EXISTS" => {
+                let a = Args { tokens: tokens }
+                a.exact(2)?
+                let key = a.key(1)?
+                if store.contains(key) {
+                    return ok(Reply::Int(1))
+                }
+                return ok(Reply::Int(0))
+            }
+            "INCR" => {
+                let a = Args { tokens: tokens }
+                a.exact(2)?
+                let key = a.key(1)?
+                let n = self.incr_by(store, key, 1)?
+                return ok(Reply::Int(n))
+            }
+            "DECR" => {
+                let a = Args { tokens: tokens }
+                a.exact(2)?
+                let key = a.key(1)?
+                let n = self.incr_by(store, key, -1)?
+                return ok(Reply::Int(n))
+            }
+            "INCRBY" => {
+                let a = Args { tokens: tokens }
+                a.exact(3)?
+                let key = a.key(1)?
+                let delta = a.int(2)?
+                let n = self.incr_by(store, key, delta)?
+                return ok(Reply::Int(n))
+            }
+            "DECRBY" => {
+                let a = Args { tokens: tokens }
+                a.exact(3)?
+                let key = a.key(1)?
+                let delta = a.int(2)?
+                let n = self.incr_by(store, key, 0 - delta)?
+                return ok(Reply::Int(n))
+            }
+            "APPEND" => {
+                let a = Args { tokens: tokens }
+                a.exact(3)?
+                let key = a.key(1)?
+                let val = a.at(2)
+                if !store.contains(key) {
+                    store.insert(key, RValue::StrV(val))
+                    return ok(Reply::Int(val.length()))
+                }
+                match store[key] {
+                    RValue::StrV(v) => {
+                        let nv = v + val
+                        store.insert(key, RValue::StrV(nv))
+                        return ok(Reply::Int(nv.length()))
+                    }
+                    _ => { return err(CommandError::WrongType) }
+                }
+            }
+            "STRLEN" => {
+                let a = Args { tokens: tokens }
+                a.exact(2)?
+                let key = a.key(1)?
+                if !store.contains(key) {
+                    return ok(Reply::Int(0))
+                }
+                match store[key] {
+                    RValue::StrV(v) => { return ok(Reply::Int(v.length())) }
+                    _ => { return err(CommandError::WrongType) }
+                }
+            }
+
+            // --- lists ---
+            "LPUSH" => {
+                let a = Args { tokens: tokens }
+                a.at_least(3)?
+                let key = a.key(1)?
+                let n = self.push_list(store, key, tokens, 2, true)?
+                return ok(Reply::Int(n))
+            }
+            "RPUSH" => {
+                let a = Args { tokens: tokens }
+                a.at_least(3)?
+                let key = a.key(1)?
+                let n = self.push_list(store, key, tokens, 2, false)?
+                return ok(Reply::Int(n))
+            }
+            "LPUSHX" => {
+                let a = Args { tokens: tokens }
+                a.at_least(3)?
+                let key = a.key(1)?
+                if !store.contains(key) {
+                    return ok(Reply::Int(0))
+                }
+                let n = self.push_list(store, key, tokens, 2, true)?
+                return ok(Reply::Int(n))
+            }
+            "RPUSHX" => {
+                let a = Args { tokens: tokens }
+                a.at_least(3)?
+                let key = a.key(1)?
+                if !store.contains(key) {
+                    return ok(Reply::Int(0))
+                }
+                let n = self.push_list(store, key, tokens, 2, false)?
+                return ok(Reply::Int(n))
+            }
+            "LPOP" => {
+                let a = Args { tokens: tokens }
+                a.exact(2)?
+                let key = a.key(1)?
+                if !store.contains(key) {
+                    return ok(Reply::Nil)
+                }
+                match store[key] {
+                    RValue::ListV(v) => {
+                        if v.length() == 0 {
+                            store.remove(key)
+                            return ok(Reply::Nil)
+                        }
+                        let first = v[0]
+                        let rest = v.slice(1, v.length())
+                        if rest.length() == 0 {
+                            store.remove(key)
+                        } else {
+                            store.insert(key, RValue::ListV(rest))
+                        }
+                        return ok(Reply::Bulk(first))
+                    }
+                    _ => { return err(CommandError::WrongType) }
+                }
+            }
+            "RPOP" => {
+                let a = Args { tokens: tokens }
+                a.exact(2)?
+                let key = a.key(1)?
+                if !store.contains(key) {
+                    return ok(Reply::Nil)
+                }
+                match store[key] {
+                    RValue::ListV(v) => {
+                        if v.length() == 0 {
+                            store.remove(key)
+                            return ok(Reply::Nil)
+                        }
+                        let mut lst = v
+                        let last = lst.pop()
+                        if lst.length() == 0 {
+                            store.remove(key)
+                        } else {
+                            store.insert(key, RValue::ListV(lst))
+                        }
+                        return ok(Reply::Bulk(last))
+                    }
+                    _ => { return err(CommandError::WrongType) }
+                }
+            }
+            "LLEN" => {
+                let a = Args { tokens: tokens }
+                a.exact(2)?
+                let key = a.key(1)?
+                if !store.contains(key) {
+                    return ok(Reply::Int(0))
+                }
+                match store[key] {
+                    RValue::ListV(v) => { return ok(Reply::Int(v.length())) }
+                    _ => { return err(CommandError::WrongType) }
+                }
+            }
+            "LRANGE" => {
+                let a = Args { tokens: tokens }
+                a.exact(4)?
+                let key = a.key(1)?
+                let start = a.int(2)?
+                let stop = a.int(3)?
+                match store.get(key) {
+                    some(v) => {
+                        match v {
+                            RValue::ListV(xs) => { return ok(Reply::Arr(self.range_of(xs, start, stop))) }
+                            _ => { return err(CommandError::WrongType) }
+                        }
+                    }
+                    none => { return ok(Reply::Arr([])) }
+                }
+            }
+            "LINDEX" => {
+                let a = Args { tokens: tokens }
+                a.exact(3)?
+                let key = a.key(1)?
+                let idx = a.int(2)?
+                if !store.contains(key) {
+                    return ok(Reply::Nil)
+                }
+                match store[key] {
+                    RValue::ListV(v) => {
+                        let n = v.length()
+                        let i = self.norm_index(idx, n)
+                        if i < 0 || i >= n {
+                            return ok(Reply::Nil)
+                        }
+                        return ok(Reply::Bulk(v[i]))
+                    }
+                    _ => { return err(CommandError::WrongType) }
+                }
+            }
+            "LTRIM" => {
+                let a = Args { tokens: tokens }
+                a.exact(4)?
+                let key = a.key(1)?
+                let start = a.int(2)?
+                let stop = a.int(3)?
+                if !store.contains(key) {
+                    return ok(Reply::Simple("OK"))
+                }
+                match store[key] {
+                    RValue::ListV(v) => {
+                        let trimmed = self.range_of(v, start, stop)
+                        if trimmed.length() == 0 {
+                            store.remove(key)
+                        } else {
+                            store.insert(key, RValue::ListV(trimmed))
+                        }
+                        return ok(Reply::Simple("OK"))
+                    }
+                    _ => { return err(CommandError::WrongType) }
+                }
+            }
+
+            // --- sets ---
+            "SADD" => {
+                let a = Args { tokens: tokens }
+                a.at_least(3)?
+                let key = a.key(1)?
+                let mut s = RSet { data: {} }
+                if store.contains(key) {
+                    match store[key] {
+                        RValue::SetV(v) => { s = v }
+                        _ => { return err(CommandError::WrongType) }
+                    }
+                }
+                let mut added = 0
+                let mut i = 2
+                while i < a.len() {
+                    let m = a.at(i)
+                    if !s.contains(m) {
+                        s.add(m)
+                        added = added + 1
+                    }
+                    i = i + 1
+                }
+                store.insert(key, RValue::SetV(s))
+                return ok(Reply::Int(added))
+            }
+            "SREM" => {
+                let a = Args { tokens: tokens }
+                a.at_least(3)?
+                let key = a.key(1)?
+                if !store.contains(key) {
+                    return ok(Reply::Int(0))
+                }
+                match store[key] {
+                    RValue::SetV(v) => {
+                        let mut s = v
+                        let mut removed = 0
+                        let mut i = 2
+                        while i < a.len() {
+                            if s.remove(a.at(i)) {
+                                removed = removed + 1
+                            }
+                            i = i + 1
+                        }
+                        if s.is_empty() {
+                            store.remove(key)
+                        } else {
+                            store.insert(key, RValue::SetV(s))
+                        }
+                        return ok(Reply::Int(removed))
+                    }
+                    _ => { return err(CommandError::WrongType) }
+                }
+            }
+            "SMEMBERS" => {
+                let a = Args { tokens: tokens }
+                a.exact(2)?
+                let key = a.key(1)?
+                if !store.contains(key) {
+                    return ok(Reply::Arr([]))
+                }
+                match store[key] {
+                    RValue::SetV(v) => { return ok(Reply::Arr(v.members())) }
+                    _ => { return err(CommandError::WrongType) }
+                }
+            }
+            "SCARD" => {
+                let a = Args { tokens: tokens }
+                a.exact(2)?
+                let key = a.key(1)?
+                if !store.contains(key) {
+                    return ok(Reply::Int(0))
+                }
+                match store[key] {
+                    RValue::SetV(v) => { return ok(Reply::Int(v.len())) }
+                    _ => { return err(CommandError::WrongType) }
+                }
+            }
+            "SISMEMBER" => {
+                let a = Args { tokens: tokens }
+                a.exact(3)?
+                let key = a.key(1)?
+                if !store.contains(key) {
+                    return ok(Reply::Int(0))
+                }
+                match store[key] {
+                    RValue::SetV(v) => {
+                        if v.contains(a.at(2)) {
+                            return ok(Reply::Int(1))
+                        }
+                        return ok(Reply::Int(0))
+                    }
+                    _ => { return err(CommandError::WrongType) }
+                }
+            }
+            "SPOP" => {
+                let a = Args { tokens: tokens }
+                a.between(2, 3)?
+                let key = a.key(1)?
+                let with_count = a.len() == 3
+                let mut count = 1
+                if with_count {
+                    count = a.int(2)?
+                    if count < 0 {
+                        return err(CommandError::InvalidNumber)
+                    }
+                }
+                if !store.contains(key) {
+                    if with_count {
+                        return ok(Reply::Arr([]))
+                    }
+                    return ok(Reply::Nil)
+                }
+                match store[key] {
+                    RValue::SetV(v) => {
+                        let mut s = v
+                        let mut picked: List[Str] = []
+                        let mut left = count
+                        while left > 0 && !s.is_empty() {
+                            let members = s.members()
+                            let idx = rand_int(0, members.length())
+                            let member = members[idx]
+                            picked.append(member)
+                            s.remove(member)
+                            left = left - 1
+                        }
+                        if s.is_empty() {
+                            store.remove(key)
+                        } else {
+                            store.insert(key, RValue::SetV(s))
+                        }
+                        if with_count {
+                            return ok(Reply::Arr(picked))
+                        }
+                        if picked.length() == 0 {
+                            return ok(Reply::Nil)
+                        }
+                        return ok(Reply::Bulk(picked[0]))
+                    }
+                    _ => { return err(CommandError::WrongType) }
+                }
+            }
+            "SRANDMEMBER" => {
+                let a = Args { tokens: tokens }
+                a.between(2, 3)?
+                let key = a.key(1)?
+                let with_count = a.len() == 3
+                let mut count = 1
+                if with_count {
+                    count = a.int(2)?
+                    if count < 0 {
+                        count = 0
+                    }
+                }
+                if !store.contains(key) {
+                    if with_count {
+                        return ok(Reply::Arr([]))
+                    }
+                    return ok(Reply::Nil)
+                }
+                match store[key] {
+                    RValue::SetV(v) => {
+                        let mut pool = v.members()
+                        let mut picked: List[Str] = []
+                        let mut left = count
+                        while left > 0 && pool.length() > 0 {
+                            let idx = rand_int(0, pool.length())
+                            picked.append(pool[idx])
+                            pool = self.remove_at(pool, idx)
+                            left = left - 1
+                        }
+                        if with_count {
+                            return ok(Reply::Arr(picked))
+                        }
+                        if picked.length() == 0 {
+                            return ok(Reply::Nil)
+                        }
+                        return ok(Reply::Bulk(picked[0]))
+                    }
+                    _ => { return err(CommandError::WrongType) }
+                }
+            }
+            "SUNION" => {
+                let a = Args { tokens: tokens }
+                a.at_least(2)?
+                let mut u = RSet { data: {} }
+                let mut i = 1
+                while i < a.len() {
+                    let key = a.key(i)?
+                    if store.contains(key) {
+                        match store[key] {
+                            RValue::SetV(v) => {
+                                loop m in v.members() {
+                                    u.add(m)
+                                }
+                            }
+                            _ => { return err(CommandError::WrongType) }
+                        }
+                    }
+                    i = i + 1
+                }
+                return ok(Reply::Arr(u.members()))
+            }
+
+            // --- hashes ---
+            "HSET" => {
+                let a = Args { tokens: tokens }
+                a.at_least(4)?
+                let key = a.key(1)?
+                if (a.len() - 2) % 2 != 0 {
+                    return err(CommandError::Arity)
+                }
+                let mut m: Map[Str, Str] = {}
+                if store.contains(key) {
+                    match store[key] {
+                        RValue::HashV(v) => { m = v }
+                        _ => { return err(CommandError::WrongType) }
+                    }
+                }
+                let mut added = 0
+                let mut i = 2
+                while i < a.len() {
+                    let f = a.at(i)
+                    if !m.contains(f) {
+                        added = added + 1
+                    }
+                    m.insert(f, a.at(i + 1))
+                    i = i + 2
+                }
+                store.insert(key, RValue::HashV(m))
+                return ok(Reply::Int(added))
+            }
+            "HGET" => {
+                let a = Args { tokens: tokens }
+                a.exact(3)?
+                let key = a.key(1)?
+                if !store.contains(key) {
+                    return ok(Reply::Nil)
+                }
+                match store[key] {
+                    RValue::HashV(m) => {
+                        if m.contains(a.at(2)) {
+                            return ok(Reply::Bulk(m[a.at(2)]))
+                        }
+                        return ok(Reply::Nil)
+                    }
+                    _ => { return err(CommandError::WrongType) }
+                }
+            }
+            "HDEL" => {
+                let a = Args { tokens: tokens }
+                a.at_least(3)?
+                let key = a.key(1)?
+                if !store.contains(key) {
+                    return ok(Reply::Int(0))
+                }
+                match store[key] {
+                    RValue::HashV(m) => {
+                        let mut mm = m
+                        let mut removed = 0
+                        let mut i = 2
+                        while i < a.len() {
+                            if mm.remove(a.at(i)) {
+                                removed = removed + 1
+                            }
+                            i = i + 1
+                        }
+                        if mm.length() == 0 {
+                            store.remove(key)
+                        } else {
+                            store.insert(key, RValue::HashV(mm))
+                        }
+                        return ok(Reply::Int(removed))
+                    }
+                    _ => { return err(CommandError::WrongType) }
+                }
+            }
+            "HGETALL" => {
+                let a = Args { tokens: tokens }
+                a.exact(2)?
+                let key = a.key(1)?
+                let mut empty: Map[Str, Str] = {}
+                if !store.contains(key) {
+                    return ok(Reply::Hash(empty))
+                }
+                match store[key] {
+                    RValue::HashV(m) => { return ok(Reply::Hash(m)) }
+                    _ => { return err(CommandError::WrongType) }
+                }
+            }
+            "HLEN" => {
+                let a = Args { tokens: tokens }
+                a.exact(2)?
+                let key = a.key(1)?
+                if !store.contains(key) {
+                    return ok(Reply::Int(0))
+                }
+                match store[key] {
+                    RValue::HashV(m) => { return ok(Reply::Int(m.length())) }
+                    _ => { return err(CommandError::WrongType) }
+                }
+            }
+            "HKEYS" => {
+                let a = Args { tokens: tokens }
+                a.exact(2)?
+                let key = a.key(1)?
+                if !store.contains(key) {
+                    return ok(Reply::Arr([]))
+                }
+                match store[key] {
+                    RValue::HashV(m) => { return ok(Reply::Arr(m.keys())) }
+                    _ => { return err(CommandError::WrongType) }
+                }
+            }
+            "HVALS" => {
+                let a = Args { tokens: tokens }
+                a.exact(2)?
+                let key = a.key(1)?
+                if !store.contains(key) {
+                    return ok(Reply::Arr([]))
+                }
+                match store[key] {
+                    RValue::HashV(m) => { return ok(Reply::Arr(m.values())) }
+                    _ => { return err(CommandError::WrongType) }
+                }
+            }
+            "HEXISTS" => {
+                let a = Args { tokens: tokens }
+                a.exact(3)?
+                let key = a.key(1)?
+                if !store.contains(key) {
+                    return ok(Reply::Int(0))
+                }
+                match store[key] {
+                    RValue::HashV(m) => {
+                        if m.contains(a.at(2)) {
+                            return ok(Reply::Int(1))
+                        }
+                        return ok(Reply::Int(0))
+                    }
+                    _ => { return err(CommandError::WrongType) }
+                }
+            }
+            "HMGET" => {
+                let a = Args { tokens: tokens }
+                a.at_least(3)?
+                let key = a.key(1)?
+                let mut out: List[Str] = []
+                let mut m: Map[Str, Str] = {}
+                if store.contains(key) {
+                    match store[key] {
+                        RValue::HashV(v) => { m = v }
+                        _ => { return err(CommandError::WrongType) }
+                    }
+                }
+                let mut i = 2
+                while i < a.len() {
+                    let f = a.at(i)
+                    if m.contains(f) {
+                        out.append(m[f])
+                    } else {
+                        out.append("")
+                    }
+                    i = i + 1
+                }
+                return ok(Reply::Arr(out))
+            }
+            "HINCRBY" => {
+                let a = Args { tokens: tokens }
+                a.exact(4)?
+                let key = a.key(1)?
+                let field = a.at(2)
+                let delta = a.int(3)?
+                let mut m: Map[Str, Str] = {}
+                if store.contains(key) {
+                    match store[key] {
+                        RValue::HashV(v) => { m = v }
+                        _ => { return err(CommandError::WrongType) }
+                    }
+                }
+                let mut cur = 0
+                if m.contains(field) {
+                    match m[field].to_int() {
+                        ok(n) => { cur = n }
+                        err(_) => { return err(CommandError::InvalidNumber) }
+                    }
+                }
+                let nv = cur + delta
+                m.insert(field, str(nv))
+                store.insert(key, RValue::HashV(m))
+                return ok(Reply::Int(nv))
+            }
+
+            // --- sorted sets ---
+            "ZADD" => {
+                let a = Args { tokens: tokens }
+                a.at_least(4)?
+                let key = a.key(1)?
+                if (a.len() - 2) % 2 != 0 {
+                    return err(CommandError::Arity)
+                }
+                let mut m: Map[Str, Float] = {}
+                if store.contains(key) {
+                    match store[key] {
+                        RValue::SortedSetV(v) => { m = v }
+                        _ => { return err(CommandError::WrongType) }
+                    }
+                }
+                let mut added = 0
+                let mut i = 2
+                while i < a.len() {
+                    let score = a.float(i)?
+                    let member = a.at(i + 1)
+                    if !m.contains(member) {
+                        added = added + 1
+                    }
+                    m.insert(member, score)
+                    i = i + 2
+                }
+                store.insert(key, RValue::SortedSetV(m))
+                return ok(Reply::Int(added))
+            }
+            "ZSCORE" => {
+                let a = Args { tokens: tokens }
+                a.exact(3)?
+                let key = a.key(1)?
+                if !store.contains(key) {
+                    return ok(Reply::Nil)
+                }
+                match store[key] {
+                    RValue::SortedSetV(m) => {
+                        if m.contains(a.at(2)) {
+                            return ok(Reply::Bulk(str(m[a.at(2)])))
+                        }
+                        return ok(Reply::Nil)
+                    }
+                    _ => { return err(CommandError::WrongType) }
+                }
+            }
+            "ZRANGE" => {
+                let a = Args { tokens: tokens }
+                a.between(4, 5)?
+                let key = a.key(1)?
+                let start = a.int(2)?
+                let stop = a.int(3)?
+                let mut withscores = false
+                if a.len() == 5 {
+                    if a.at(4).to_upper() != "WITHSCORES" {
+                        return err(CommandError::Syntax)
+                    }
+                    withscores = true
+                }
+                match store.get(key) {
+                    some(v) => {
+                        match v {
+                            RValue::SortedSetV(m) => {
+                                let sorted = self.zsorted(m)
+                                let page = self.range_of(sorted, start, stop)
+                                if withscores {
+                                    let mut out: List[Str] = []
+                                    loop member in page {
+                                        out.append(member)
+                                        out.append(str(m[member]))
+                                    }
+                                    return ok(Reply::Arr(out))
+                                }
+                                return ok(Reply::Arr(page))
+                            }
+                            _ => { return err(CommandError::WrongType) }
+                        }
+                    }
+                    none => { return ok(Reply::Arr([])) }
+                }
+            }
+            "ZREVRANGE" => {
+                let a = Args { tokens: tokens }
+                a.between(4, 5)?
+                let key = a.key(1)?
+                let start = a.int(2)?
+                let stop = a.int(3)?
+                let mut withscores = false
+                if a.len() == 5 {
+                    if a.at(4).to_upper() != "WITHSCORES" {
+                        return err(CommandError::Syntax)
+                    }
+                    withscores = true
+                }
+                match store.get(key) {
+                    some(v) => {
+                        match v {
+                            RValue::SortedSetV(m) => {
+                                let sorted = self.zsorted(m)
+                                let rev = sorted.reverse()
+                                let page = self.range_of(rev, start, stop)
+                                if withscores {
+                                    let mut out: List[Str] = []
+                                    loop member in page {
+                                        out.append(member)
+                                        out.append(str(m[member]))
+                                    }
+                                    return ok(Reply::Arr(out))
+                                }
+                                return ok(Reply::Arr(page))
+                            }
+                            _ => { return err(CommandError::WrongType) }
+                        }
+                    }
+                    none => { return ok(Reply::Arr([])) }
+                }
+            }
+            "ZRANK" => {
+                let a = Args { tokens: tokens }
+                a.exact(3)?
+                let key = a.key(1)?
+                if !store.contains(key) {
+                    return ok(Reply::Nil)
+                }
+                match store[key] {
+                    RValue::SortedSetV(m) => {
+                        let sorted = self.zsorted(m)
+                        let idx = sorted.index_of(a.at(2))
+                        if idx < 0 {
+                            return ok(Reply::Nil)
+                        }
+                        return ok(Reply::Int(idx))
+                    }
+                    _ => { return err(CommandError::WrongType) }
+                }
+            }
+            "ZCARD" => {
+                let a = Args { tokens: tokens }
+                a.exact(2)?
+                let key = a.key(1)?
+                if !store.contains(key) {
+                    return ok(Reply::Int(0))
+                }
+                match store[key] {
+                    RValue::SortedSetV(m) => { return ok(Reply::Int(m.length())) }
+                    _ => { return err(CommandError::WrongType) }
+                }
+            }
+            "ZREM" => {
+                let a = Args { tokens: tokens }
+                a.at_least(3)?
+                let key = a.key(1)?
+                if !store.contains(key) {
+                    return ok(Reply::Int(0))
+                }
+                match store[key] {
+                    RValue::SortedSetV(m) => {
+                        let mut mm = m
+                        let mut removed = 0
+                        let mut i = 2
+                        while i < a.len() {
+                            if mm.remove(a.at(i)) {
+                                removed = removed + 1
+                            }
+                            i = i + 1
+                        }
+                        if mm.length() == 0 {
+                            store.remove(key)
+                        } else {
+                            store.insert(key, RValue::SortedSetV(mm))
+                        }
+                        return ok(Reply::Int(removed))
+                    }
+                    _ => { return err(CommandError::WrongType) }
+                }
+            }
+            "ZINCRBY" => {
+                let a = Args { tokens: tokens }
+                a.exact(4)?
+                let key = a.key(1)?
+                let inc = a.float(2)?
+                let member = a.at(3)
+                let mut m: Map[Str, Float] = {}
+                if store.contains(key) {
+                    match store[key] {
+                        RValue::SortedSetV(v) => { m = v }
+                        _ => { return err(CommandError::WrongType) }
+                    }
+                }
+                let nv = m.get_or(member, 0.0) + inc
+                m.insert(member, nv)
+                store.insert(key, RValue::SortedSetV(m))
+                return ok(Reply::Bulk(str(nv)))
+            }
+            "ZCOUNT" => {
+                let a = Args { tokens: tokens }
+                a.exact(4)?
+                let key = a.key(1)?
+                let min = self.score_bound(a.at(2))?
+                let max = self.score_bound(a.at(3))?
+                if !store.contains(key) {
+                    return ok(Reply::Int(0))
+                }
+                match store[key] {
+                    RValue::SortedSetV(m) => {
+                        let mut count = 0
+                        loop (member, score) in m {
+                            if score >= min && score <= max {
+                                count = count + 1
+                            }
+                        }
+                        return ok(Reply::Int(count))
+                    }
+                    _ => { return err(CommandError::WrongType) }
+                }
+            }
+
+            // --- JSON ---
+            "JSON.SET" => {
+                let a = Args { tokens: tokens }
+                a.exact(3)?
+                let key = a.key(1)?
+                let jp = JsonParser {}
+                match jp.parse(a.at(2)) {
+                    ok(j) => {
+                        store.insert(key, RValue::JsonV(j))
+                        return ok(Reply::Simple("OK"))
+                    }
+                    err(_) => { return err(CommandError::InvalidJson) }
+                }
+            }
+            "JSON.GET" => {
+                let a = Args { tokens: tokens }
+                a.exact(2)?
+                let key = a.key(1)?
+                if !store.contains(key) {
+                    return ok(Reply::Nil)
+                }
+                match store[key] {
+                    RValue::JsonV(j) => {
+                        let jp = JsonParser {}
+                        return ok(Reply::Bulk(jp.to_string(j)))
+                    }
+                    _ => { return err(CommandError::WrongType) }
+                }
+            }
+            "JSON.DEL" => {
+                let a = Args { tokens: tokens }
+                a.exact(2)?
+                let key = a.key(1)?
+                if !store.contains(key) {
+                    return ok(Reply::Int(0))
+                }
+                match store[key] {
+                    RValue::JsonV(_) => {
+                        store.remove(key)
+                        return ok(Reply::Int(1))
+                    }
+                    _ => { return err(CommandError::WrongType) }
+                }
+            }
+            "JSON.TYPE" => {
+                let a = Args { tokens: tokens }
+                a.exact(2)?
+                let key = a.key(1)?
+                if !store.contains(key) {
+                    return ok(Reply::Nil)
+                }
+                match store[key] {
+                    RValue::JsonV(j) => {
+                        let jp = JsonParser {}
+                        return ok(Reply::Simple(jp.type_of(j)))
+                    }
+                    _ => { return err(CommandError::WrongType) }
+                }
+            }
+
+            // --- utility ---
+            "TYPE" => {
+                let a = Args { tokens: tokens }
+                a.exact(2)?
+                let key = a.key(1)?
+                match store.get(key) {
+                    some(v) => {
+                        match v {
+                            RValue::StrV(_) => { return ok(Reply::Simple("string")) }
+                            RValue::ListV(_) => { return ok(Reply::Simple("list")) }
+                            RValue::SetV(_) => { return ok(Reply::Simple("set")) }
+                            RValue::HashV(_) => { return ok(Reply::Simple("hash")) }
+                            RValue::JsonV(_) => { return ok(Reply::Simple("json")) }
+                            RValue::SortedSetV(_) => { return ok(Reply::Simple("zset")) }
+                        }
+                    }
+                    none => { return ok(Reply::Simple("none")) }
+                }
+            }
+            "DBSIZE" => {
+                let a = Args { tokens: tokens }
+                a.exact(1)?
+                return ok(Reply::Int(store.length()))
+            }
+            "KEYS" => {
+                let a = Args { tokens: tokens }
+                a.between(1, 2)?
+                let mut pat = "*"
+                if a.len() == 2 {
+                    pat = a.at(1)
+                }
+                let all = store.keys()
+                let mut out: List[Str] = []
+                loop k in all {
+                    if self.glob(pat, k) {
+                        out.append(k)
+                    }
+                }
+                return ok(Reply::Arr(out))
+            }
+            "RANDOMKEY" => {
+                let a = Args { tokens: tokens }
+                a.exact(1)?
+                let ks = store.keys()
+                if ks.length() == 0 {
+                    return ok(Reply::Nil)
+                }
+                return ok(Reply::Bulk(ks[rand_int(0, ks.length())]))
+            }
+            "RENAME" => {
+                let a = Args { tokens: tokens }
+                a.exact(3)?
+                let src = a.key(1)?
+                let dst = a.key(2)?
+                if src == dst {
+                    return ok(Reply::Simple("OK"))
+                }
+                if !store.contains(src) {
+                    return err(CommandError::NoSuchKey)
+                }
+                let v = store[src]
+                store.insert(dst, v)
+                store.remove(src)
+                return ok(Reply::Simple("OK"))
+            }
+            "INFO" => {
+                let a = Args { tokens: tokens }
+                a.exact(1)?
+                let metrics = Metrics {}
+                let mut info: Map[Str, Str] = {}
+                info.insert("reagis_version", "0.2.0")
+                info.insert("aegis_version", "0.9.0")
+                info.insert("uptime_ms", str(now_ms() - started_ms))
+                info.insert("keys", str(store.length()))
+                info.insert("commands_total", str(metrics.get(command_counts, "total")))
+                loop (k, v) in command_counts {
+                    if k != "total" {
+                        info.insert("cmd_" + k, str(v))
+                    }
+                }
+                return ok(Reply::Hash(info))
+            }
+            "FLUSHALL" => {
+                let a = Args { tokens: tokens }
+                a.exact(1)?
+                let ks = store.keys()
+                loop k in ks {
+                    store.remove(k)
+                }
+                return ok(Reply::Simple("OK"))
+            }
+            _ => { return err(CommandError::UnknownCommand) }
+        }
+    }
+}

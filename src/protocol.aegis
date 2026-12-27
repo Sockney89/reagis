@@ -1,0 +1,213 @@
+// Protocol types and codecs for Reagis.
+// Compiled as part of the root module (see README: prelude types are
+// root-module-only, so the five files use Aegis multi-file compilation).
+
+// A small Set wrapper over Map. Keeps set operations in Reagis' own
+// vocabulary instead of depending on the prelude Set's private field.
+struct RSet {
+    mut data: Map[Str, Int]
+}
+
+impl RSet {
+    fn add(mut self, v: Str) -> Empty {
+        self.data.insert(v, 0)
+    }
+
+    fn remove(mut self, v: Str) -> Bool {
+        return self.data.remove(v)
+    }
+
+    fn contains(self, v: Str) -> Bool {
+        return self.data.contains(v)
+    }
+
+    fn len(self) -> Int {
+        return self.data.length()
+    }
+
+    fn members(self) -> List[Str] {
+        return self.data.keys()
+    }
+
+    fn is_empty(self) -> Bool {
+        return self.data.length() == 0
+    }
+}
+
+// The type-safe value engine. Every stored value is one of these variants.
+enum RValue {
+    StrV(Str),
+    ListV(List[Str]),
+    SetV(RSet),
+    HashV(Map[Str, Str]),
+    JsonV(Json),
+    SortedSetV(Map[Str, Float])
+}
+
+// A successful reply, before protocol encoding.
+enum Reply {
+    Simple(Str),
+    Int(Int),
+    Bulk(Str),
+    Nil,
+    Arr(List[Str]),
+    Hash(Map[Str, Str])
+}
+
+// Commands fail as values, not as stringly-typed replies.
+enum CommandError {
+    Arity,
+    WrongType,
+    InvalidKey,
+    InvalidNumber,
+    InvalidJson,
+    Syntax,
+    NoSuchKey,
+    UnknownCommand,
+    EmptyCommand
+}
+
+// Enums carry data only; behaviour lives on a struct.
+struct Errors {}
+
+impl Errors {
+    fn message(self, e: CommandError) -> Str {
+        return match e {
+            CommandError::Arity => "wrong number of args"
+            CommandError::WrongType => "WRONGTYPE"
+            CommandError::InvalidKey => "invalid key"
+            CommandError::InvalidNumber => "invalid number"
+            CommandError::InvalidJson => "invalid json"
+            CommandError::Syntax => "syntax error"
+            CommandError::NoSuchKey => "no such key"
+            CommandError::UnknownCommand => "unknown command"
+            CommandError::EmptyCommand => "empty command"
+        }
+    }
+}
+
+// One trait, two wire formats: RESP-like lines for TCP and JSON for REST.
+trait Codec {
+    fn encode(self, r: Result[Reply, CommandError]) -> Str
+}
+
+struct RespCodec {}
+
+impl Codec for RespCodec {
+    fn encode(self, r: Result[Reply, CommandError]) -> Str {
+        match r {
+            ok(rep) => { return self.reply(rep) }
+            err(e) => {
+                let errors = Errors {}
+                return "-" + errors.message(e) + "\r\n"
+            }
+        }
+    }
+}
+
+impl RespCodec {
+    fn reply(self, rep: Reply) -> Str {
+        let mut sb = StrBuf { handle: 0 }
+        match rep {
+            Reply::Simple(s) => {
+                sb.append("+")
+                sb.append(s)
+                sb.append("\r\n")
+            }
+            Reply::Int(n) => {
+                sb.append(":")
+                sb.append_int(n)
+                sb.append("\r\n")
+            }
+            Reply::Nil => {
+                sb.append("$-1\r\n")
+            }
+            Reply::Bulk(s) => {
+                sb.append("$")
+                sb.append_int(s.length())
+                sb.append("\r\n")
+                sb.append(s)
+                sb.append("\r\n")
+            }
+            Reply::Arr(xs) => {
+                sb.append("*")
+                sb.append_int(xs.length())
+                sb.append("\r\n")
+                loop v in xs {
+                    sb.append("$")
+                    sb.append_int(v.length())
+                    sb.append("\r\n")
+                    sb.append(v)
+                    sb.append("\r\n")
+                }
+            }
+            Reply::Hash(m) => {
+                let ks = m.keys()
+                sb.append("*")
+                sb.append_int(ks.length() * 2)
+                sb.append("\r\n")
+                loop k in ks {
+                    let v = m[k]
+                    sb.append("$")
+                    sb.append_int(k.length())
+                    sb.append("\r\n")
+                    sb.append(k)
+                    sb.append("\r\n")
+                    sb.append("$")
+                    sb.append_int(v.length())
+                    sb.append("\r\n")
+                    sb.append(v)
+                    sb.append("\r\n")
+                }
+            }
+        }
+        return sb.to_string()
+    }
+}
+
+struct JsonCodec {}
+
+impl Codec for JsonCodec {
+    fn encode(self, r: Result[Reply, CommandError]) -> Str {
+        let jp = JsonParser {}
+        match r {
+            ok(rep) => { return jp.to_string(self.reply(rep)) }
+            err(e) => { return self.error(e) }
+        }
+    }
+}
+
+impl JsonCodec {
+    fn error(self, e: CommandError) -> Str {
+        let jp = JsonParser {}
+        let errors = Errors {}
+        return jp.to_string(Json::Obj({"ok": Json::Bool(false), "error": Json::Str(errors.message(e))}))
+    }
+
+    fn reply(self, rep: Reply) -> Json {
+        match rep {
+            Reply::Simple(s) => {
+                return Json::Obj({"ok": Json::Bool(true), "type": Json::Str("simple"), "value": Json::Str(s)})
+            }
+            Reply::Int(n) => {
+                return Json::Obj({"ok": Json::Bool(true), "type": Json::Str("integer"), "value": Json::Int(n)})
+            }
+            Reply::Bulk(s) => {
+                return Json::Obj({"ok": Json::Bool(true), "type": Json::Str("bulk"), "value": Json::Str(s)})
+            }
+            Reply::Nil => {
+                return Json::Obj({"ok": Json::Bool(true), "type": Json::Str("nil")})
+            }
+            Reply::Arr(xs) => {
+                return Json::Obj({"ok": Json::Bool(true), "type": Json::Str("array"), "value": Json::Arr(xs.map(|x: Str| Json::Str(x)))}) 
+            }
+            Reply::Hash(m) => {
+                let mut obj: Map[Str, Json] = {}
+                loop (k, v) in m {
+                    obj.insert(k, Json::Str(v))
+                }
+                return Json::Obj({"ok": Json::Bool(true), "type": Json::Str("hash"), "value": Json::Obj(obj)})
+            }
+        }
+    }
+}

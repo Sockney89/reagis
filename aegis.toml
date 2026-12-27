@@ -1,0 +1,4 @@
+name = "reagis"
+version = "0.2.0"
+sources = ["src/**/*.aegis"]
+main = "App::main"

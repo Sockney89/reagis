@@ -1,0 +1,4 @@
+name = "engine_tests"
+version = "0.2.0"
+sources = ["../src/**/*.aegis", "engine_tests.aegis"]
+main = "Tests::main"

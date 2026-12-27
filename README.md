@@ -121,17 +121,17 @@ aegis build
 .\engine_tests.exe
 ```
 
-The Python client reuses one TCP/HTTP connection so its latency numbers measure the server, not per-request connect cost.
+The Python client reuses one TCP/HTTP connection so its latency numbers measure the server, not per-request connect cost. The same TCP client runs against `tcp-async` (`--mode tcp-async`); in that mode it also checks a second concurrent connection.
 
 ## Measured performance
 
 Environment: local Windows machine, Aegis 0.9.0, single client on a persistent connection. Median values are more representative than averages.
 
-- Blocking TCP (56 commands): median ~0.022 ms, p95 ~0.057 ms, max ~0.1 ms.
-- REST via `serve_inline` (15 requests): median ~0.093 ms, p95 ~3.2 ms (first request warms up), max ~2.7 ms.
-- Reactor TCP (56 commands): median ~16 ms.
+- Blocking TCP (106 checks): median ~0.021 ms, p95 ~0.034 ms, max ~0.2 ms.
+- REST via `serve_inline` (30 requests): median ~0.088 ms, p95 ~1.4 ms (first request warms up), max ~2.8 ms.
+- Reactor TCP (107 checks): median ~15.8 ms.
 
-The reactor figure is the Aegis runtime event loop's wake latency on this Windows host (~15.6 ms per tick), not Reagis dispatch cost; that is why `tcp` remains the default and `tcp-async` is opt-in. Per-connection timings are not reported because Windows loopback connect itself intermittently costs ~15 ms (reproduced against a plain Python server too).
+The reactor figure is the Aegis runtime event loop's wake latency on this Windows host (~15.6 ms per tick), not Reagis dispatch cost; that is why `tcp` remains the default and `tcp-async` is opt-in. The reactor suite also checks a second concurrent connection, which the blocking loop deliberately cannot serve. Per-connection timings are not reported because Windows loopback connect itself intermittently costs ~15 ms (reproduced against a plain Python server too).
 
 These numbers are a showcase of Aegis throughput on a small workload, not a benchmark against Redis. Redis remains substantially faster and far more complete.
 

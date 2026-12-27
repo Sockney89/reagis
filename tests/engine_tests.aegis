@@ -15,6 +15,40 @@ impl Tests {
         }
     }
 
+    fn check_bool(mut self, name: Str, cond: Bool, detail: Str) -> Empty {
+        if cond {
+            self.passed = self.passed + 1
+        } else {
+            self.failed = self.failed + 1
+            println("FAIL " + name + ": " + detail)
+        }
+    }
+
+    fn sorted_csv(self, s: Str) -> Str {
+        if s == "" {
+            return ""
+        }
+        let xs = s.split(",")
+        let sorted = xs.sort(|a: Str, b: Str| {
+            if a < b {
+                return -1
+            }
+            if a > b {
+                return 1
+            }
+            return 0
+        })
+        return sorted.join(",")
+    }
+
+    fn contains_csv(self, s: Str, item: Str) -> Bool {
+        if s == "" {
+            return false
+        }
+        let xs = s.split(",")
+        return xs.contains(item)
+    }
+
     fn count(self, s: Str) -> Int {
         if s == "" {
             return 0
@@ -30,7 +64,14 @@ impl Tests {
             Reply::Bulk(s) => { return s }
             Reply::Nil => { return "(nil)" }
             Reply::Arr(xs) => { return xs.join(",") }
-            Reply::Hash(m) => { return "hash(" + str(m.length()) + ")" }
+            Reply::Hash(m) => {
+                let mut parts: List[Str] = []
+                loop (k, v) in m {
+                    parts.append(k)
+                    parts.append(v)
+                }
+                return parts.join(",")
+            }
         }
     }
 
@@ -70,22 +111,36 @@ impl Tests {
         let mut store: Map[Str, RValue] = {}
 
         t.check("ping", t.run(store, "PING"), "PONG")
+        t.check("echo", t.run(store, "ECHO hi"), "hi")
         t.check("set", t.run(store, "SET foo bar"), "OK")
         t.check("get", t.run(store, "GET foo"), "bar")
+        t.check("append", t.run(store, "APPEND foo baz"), "6")
+        t.check("strlen", t.run(store, "STRLEN foo"), "6")
         t.check("get-missing", t.run(store, "GET nope"), "(nil)")
         t.check("wrongtype", t.run(store, "LPUSH foo x"), "ERR WRONGTYPE")
         t.check("arity", t.run(store, "GET"), "ERR wrong number of args")
         t.check("badkey", t.run(store, "SET bad! v"), "ERR invalid key")
         t.check("unknown", t.run(store, "NOPE"), "ERR unknown command")
 
+        t.check("setnx-new", t.run(store, "SETNX sn x"), "1")
+        t.check("setnx-old", t.run(store, "SETNX sn y"), "0")
+        t.check("setnx-get", t.run(store, "GET sn"), "x")
+        t.check("getset-miss", t.run(store, "GETSET gs one"), "(nil)")
+        t.check("getset-hit", t.run(store, "GETSET gs two"), "one")
+        t.check("getdel", t.run(store, "GETDEL gs"), "two")
+        t.check("getdel-gone", t.run(store, "GET gs"), "(nil)")
+
         t.check("incr", t.run(store, "INCR c"), "1")
         t.check("incr2", t.run(store, "INCR c"), "2")
         t.check("incrby", t.run(store, "INCRBY c 3"), "5")
         t.check("decrby", t.run(store, "DECRBY c 2"), "3")
+        t.check("decr", t.run(store, "DECR c"), "2")
         t.check("mset", t.run(store, "MSET a 1 b 2"), "OK")
         t.check("mget", t.run(store, "MGET a b z"), "1,2,")
         t.check("del", t.run(store, "DEL a b"), "2")
         t.check("exists", t.run(store, "EXISTS a"), "0")
+        t.check("mset-atomic", t.run(store, "MSET atomic1 1 bad! 2"), "ERR invalid key")
+        t.check("mset-atomic-clean", t.run(store, "GET atomic1"), "(nil)")
 
         t.check("rpush", t.run(store, "RPUSH l a b c d"), "4")
         t.check("lrange", t.run(store, "LRANGE l 1 2"), "b,c")
@@ -93,12 +148,26 @@ impl Tests {
         t.check("lrange2", t.run(store, "LRANGE l 0 -1"), "a,b")
         t.check("lpop", t.run(store, "LPOP l"), "a")
         t.check("llen", t.run(store, "LLEN l"), "1")
+        t.check("rpush-rpop", t.run(store, "RPUSH rl a b"), "2")
+        t.check("rpop", t.run(store, "RPOP rl"), "b")
+        t.check("lindex", t.run(store, "LINDEX rl 0"), "a")
+        t.check("lindex-oob", t.run(store, "LINDEX rl 9"), "(nil)")
+        t.check("rpushx-miss", t.run(store, "RPUSHX nolist x"), "0")
+        t.check("ltrim-empty", t.run(store, "LTRIM rl 5 6"), "OK")
+        t.check("ltrim-gone", t.run(store, "EXISTS rl"), "0")
 
         t.check("sadd", t.run(store, "SADD s x y z"), "3")
         t.check("scard", t.run(store, "SCARD s"), "3")
         t.check("sismember", t.run(store, "SISMEMBER s y"), "1")
         t.check("srem", t.run(store, "SREM s y"), "1")
+        t.check("smembers", t.sorted_csv(t.run(store, "SMEMBERS s")), "x,z")
         t.check("sunion-card", str(t.count(t.run(store, "SUNION s s"))), "2")
+        t.check("srand-member", str(t.contains_csv("x,z", t.run(store, "SRANDMEMBER s"))), "true")
+        let popped = t.run(store, "SPOP s")
+        t.check_bool("spop-member", t.contains_csv("x,z", popped), popped)
+        t.check("spop-card", t.run(store, "SCARD s"), "1")
+        t.run(store, "SADD s2 a b c")
+        t.check("smembers-sorted", t.sorted_csv(t.run(store, "SMEMBERS s2")), "a,b,c")
 
         t.check("hset", t.run(store, "HSET h f1 v1 f2 v2"), "2")
         t.check("hget", t.run(store, "HGET h f1"), "v1")
@@ -107,6 +176,8 @@ impl Tests {
         t.check("hincrby", t.run(store, "HINCRBY h n 4"), "4")
         t.check("hincrby2", t.run(store, "HINCRBY h n 1"), "5")
         t.check("hmget", t.run(store, "HMGET h f1 z"), "v1,")
+        t.check("hkeys", t.sorted_csv(t.run(store, "HKEYS h")), "f1,f2,n")
+        t.check("hvals", t.sorted_csv(t.run(store, "HVALS h")), "5,v1,v2")
         t.check("hdel", t.run(store, "HDEL h f1 f2"), "2")
 
         t.check("zadd", t.run(store, "ZADD z 5 e 1 a 3 c"), "3")
@@ -114,21 +185,36 @@ impl Tests {
         t.check("zrange-scores", t.run(store, "ZRANGE z 0 -1 WITHSCORES"), "a,1,c,3,e,5")
         t.check("zrevrange", t.run(store, "ZREVRANGE z 0 1"), "e,c")
         t.check("zrank", t.run(store, "ZRANK z c"), "1")
+        t.check("zrank-miss", t.run(store, "ZRANK z nope"), "(nil)")
         t.check("zscore", t.run(store, "ZSCORE z a"), "1")
         t.check("zcount", t.run(store, "ZCOUNT z 2 4"), "1")
+        t.check("zcount-inf", t.run(store, "ZCOUNT z -inf +inf"), "3")
         t.check("zincrby", t.run(store, "ZINCRBY z 2 a"), "3")
         t.check("zrem", t.run(store, "ZREM z e"), "1")
+        t.check("zrevrange-scores", t.run(store, "ZREVRANGE z 0 -1 WITHSCORES"), "c,3,a,3")
         t.check("zcard", t.run(store, "ZCARD z"), "2")
 
         t.check("json-set", t.run_json(store, `{"cmd":"JSON.SET","args":["j","{\"a\":1}"]}`), "OK")
         t.check("json-get", t.run_json(store, `{"cmd":"JSON.GET","args":["j"]}`), `{"a":1}`)
         t.check("json-type", t.run_json(store, `{"cmd":"JSON.TYPE","args":["j"]}`), "obj")
+        t.check("type-json", t.run(store, "TYPE j"), "json")
+        t.check("json-del", t.run_json(store, `{"cmd":"JSON.DEL","args":["j"]}`), "1")
+        t.check("json-gone", t.run_json(store, `{"cmd":"JSON.GET","args":["j"]}`), "(nil)")
 
         t.check("rename", t.run(store, "RENAME foo foo2"), "OK")
-        t.check("rename-get", t.run(store, "GET foo2"), "bar")
+        t.check("rename-get", t.run(store, "GET foo2"), "barbaz")
         t.check("rename-old", t.run(store, "EXISTS foo"), "0")
         t.check("type-list", t.run(store, "TYPE l"), "list")
-        t.check("dbsize", t.run(store, "DBSIZE"), "7")
+        t.check("type-hash", t.run(store, "TYPE h"), "hash")
+        t.check("type-set", t.run(store, "TYPE s2"), "set")
+        t.check("type-zset", t.run(store, "TYPE z"), "zset")
+        t.check("type-string", t.run(store, "TYPE foo2"), "string")
+        t.check("keys-z", t.sorted_csv(t.run(store, "KEYS z*")), "z")
+        t.check_bool("randomkey", t.run(store, "RANDOMKEY") != "(nil)", "randomkey was nil")
+        t.check_bool("info", t.contains_csv(t.run(store, "INFO"), "aegis_version"), "missing aegis_version")
+
+        t.check("flushall", t.run(store, "FLUSHALL"), "OK")
+        t.check("dbsize-empty", t.run(store, "DBSIZE"), "0")
 
         println("native tests: passed=" + str(t.passed) + " failed=" + str(t.failed))
         return t.failed
